@@ -14,7 +14,9 @@ MathBoard — доска для математики, геометрии и те
 * автоматические точки пересечения фигур (жёлтые) и магнитная привязка к ним
   и к вершинам/концам фигур при рисовании;
 * построитель графиков функций: несколько формул, свой цвет у каждой,
-  зум колесом, перетаскивание, отметки пересечений графиков и осей;
+  зум колесом, перетаскивание, отметки пересечений графиков и осей,
+  интерактивный параметр a (ползунок, точный ввод, анимация) и неявные
+  уравнения F(x, y) = 0 через Marching Squares;
 * вершины графа с автонумерацией (1,2,3… или A,B,C…) и рёбра (линия/стрелка);
 * Ctrl+Z / Ctrl+Y — отмена и возврат, кнопка «Очистить»;
 * автосохранение в board_autosave.json при закрытии и каждые 20 секунд.
@@ -402,13 +404,28 @@ FUNCS = {
 FUNC_GLOBALS = {"__builtins__": {}}
 
 
+VAR_A_RE = re.compile(r"(?<![A-Za-z0-9_])a(?![A-Za-z0-9_])")
+VAR_Y_RE = re.compile(r"(?<![A-Za-z0-9_])y(?![A-Za-z0-9_])")
+
+
+def uses_param_a(expr):
+    """Есть ли в формуле параметр a (отдельная переменная, а не буква в имени)."""
+    return bool(VAR_A_RE.search(expr or ""))
+
+
 def normalize_expr(s):
     """Приводит запись формулы к синтаксису Python.
 
-    ^ -> **, десятичная запятая, неявное умножение: 2x -> 2*x, 2(x+1) -> 2*(x+1),
-    x(x-1) -> x*(x-1), (x+1)(x-1) -> (x+1)*(x-1).
+    |x| -> abs(x), ^ -> **, десятичная запятая, неявное умножение:
+    2x -> 2*x, 2a -> 2*a, 2(x+1) -> 2*(x+1), a(x-1) -> a*(x-1),
+    (x+1)(x-1) -> (x+1)*(x-1), (x+1)y -> (x+1)*y.
     """
     s = s.strip()
+    # модули: |x| + |y| -> abs(x) + abs(y)
+    prev = None
+    while prev != s:
+        prev = s
+        s = re.sub(r"\|([^|]+)\|", r"abs(\1)", s)
     for a, b in (("^", "**"), ("\u2212", "-"), ("\u2013", "-"),
                  ("\u00d7", "*"), ("\u00b7", "*"), ("\u00f7", "/")):
         s = s.replace(a, b)
@@ -416,9 +433,200 @@ def normalize_expr(s):
     # число перед буквой/скобкой: 2x, 2pi, 2sin(x), 2(x+1); но не log2(x) и не 2e-3
     s = re.sub(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\s*(?=(?![eE][+\-]?\d)[A-Za-z(])",
                r"\1*", s)
-    s = re.sub(r"(?<![A-Za-z0-9_])x\s*(?=\()", "x*", s)
-    s = re.sub(r"\)\s*(?=[x(0-9])", ")*", s)
+    # переменные x, y, a перед скобкой: x(x-1), a(x+1), y(x)
+    s = re.sub(r"(?<![A-Za-z0-9_])([xya])\s*(?=\()", r"\1*", s)
+    # скобка перед переменной/скобкой/числом: (x+1)(x-1), (x+1)y, (x+1)2
+    s = re.sub(r"\)\s*(?=[xya(0-9])", ")*", s)
     return s
+
+
+def parse_plot_formula(expr):
+    """Разбирает формулу графика.
+
+    Возвращает (kind, code, uses_a, error):
+      kind == "explicit" — обычная функция y = f(x);
+      kind == "implicit" — неявное уравнение F(x, y) = 0:
+        * есть знак '=': левая и правая части переносятся в left - right;
+        * нет '=' но есть переменная y: выражение само считается F(x, y) = 0.
+    """
+    s = (expr or "").strip()
+    uses_a = uses_param_a(s)
+    if not s:
+        return None, None, uses_a, "пустая формула"
+    try:
+        if "=" in s:
+            parts = s.split("=")
+            if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                return None, None, uses_a, "ошибка записи"
+            left, right = parts
+            py = "(%s) - (%s)" % (normalize_expr(left), normalize_expr(right))
+            code = compile(py, "<формула>", "eval")
+            return "implicit", code, uses_a, None
+        if VAR_Y_RE.search(s):
+            code = compile(normalize_expr(s), "<формула>", "eval")
+            return "implicit", code, uses_a, None
+        code = compile(normalize_expr(s), "<формула>", "eval")
+        return "explicit", code, uses_a, None
+    except Exception as exc:
+        return None, None, uses_a, str(exc)
+
+
+def marching_squares_segments(code, ns, x_min, x_max, y_min, y_max, nx, ny):
+    """Быстрый Marching Squares для изолинии F(x, y) = 0 на видимой сетке.
+
+    Возвращает (segments, valid_count): segments — список отрезков
+    ((x1, y1), (x2, y2)) в мировых координатах, valid_count — сколько узлов
+    сетки удалось вычислить (0 — формула не вычисляется).
+    """
+    if nx < 1 or ny < 1 or x_max <= x_min or y_max <= y_min:
+        return [], 0
+    dx = (x_max - x_min) / float(nx)
+    dy = (y_max - y_min) / float(ny)
+    vals = []
+    valid = 0
+    eval_globals = FUNC_GLOBALS
+    ns_loc = ns
+    for j in range(ny + 1):
+        y = y_min + j * dy
+        ns_loc["y"] = y
+        row = []
+        for i in range(nx + 1):
+            ns_loc["x"] = x_min + i * dx
+            try:
+                v = float(eval(code, eval_globals, ns_loc))
+                if not math.isfinite(v):
+                    v = float("nan")
+                else:
+                    valid += 1
+            except Exception:
+                v = float("nan")
+            row.append(v)
+        vals.append(row)
+    if valid == 0:
+        return [], 0
+    segs = []
+    for j in range(ny):
+        row0 = vals[j]
+        row1 = vals[j + 1]
+        y0 = y_min + j * dy
+        y1 = y0 + dy
+        for i in range(nx):
+            v00 = row0[i]
+            v10 = row0[i + 1]
+            v11 = row1[i + 1]
+            v01 = row1[i]
+            if v00 != v00 or v10 != v10 or v11 != v11 or v01 != v01:
+                continue
+            c0 = v00 >= 0.0
+            c1 = v10 >= 0.0
+            c2 = v11 >= 0.0
+            c3 = v01 >= 0.0
+            if c0 == c1 == c2 == c3:
+                continue
+            x0 = x_min + i * dx
+            x1 = x0 + dx
+            pts = {}
+            # рёбра ячейки: 0 — низ, 1 — право, 2 — верх, 3 — лево
+            if c0 != c1:
+                t = v00 / (v00 - v10) if v00 != v10 else 0.5
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                pts[0] = (x0 + t * dx, y0)
+            if c1 != c2:
+                t = v10 / (v10 - v11) if v10 != v11 else 0.5
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                pts[1] = (x1, y0 + t * dy)
+            if c3 != c2:
+                t = v01 / (v01 - v11) if v01 != v11 else 0.5
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                pts[2] = (x0 + t * dx, y1)
+            if c0 != c3:
+                t = v00 / (v00 - v01) if v00 != v01 else 0.5
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                pts[3] = (x0, y0 + t * dy)
+            if len(pts) == 2:
+                keys = sorted(pts.keys())
+                segs.append((pts[keys[0]], pts[keys[1]]))
+            elif len(pts) == 4:
+                # седловая ячейка: соединяем по знаку в центре
+                center = 0.25 * (v00 + v10 + v11 + v01)
+                if (center >= 0.0) == c0:
+                    pairs = ((0, 1), (2, 3))
+                else:
+                    pairs = ((0, 3), (1, 2))
+                for ea, eb in pairs:
+                    if ea in pts and eb in pts:
+                        segs.append((pts[ea], pts[eb]))
+    return segs, valid
+
+
+def _seg_seg_point(a, b, c, d):
+    """Точка пересечения отрезков a-b и c-d (или None)."""
+    ax, ay = a
+    bx, by = b
+    cx, cy = c
+    dx, dy = d
+    rx, ry = bx - ax, by - ay
+    sx, sy = dx - cx, dy - cy
+    den = rx * sy - ry * sx
+    if abs(den) < 1e-12:
+        return None
+    qx, qy = cx - ax, cy - ay
+    t = (qx * sy - qy * sx) / den
+    u = (qx * ry - qy * rx) / den
+    if -1e-7 <= t <= 1.0 + 1e-7 and -1e-7 <= u <= 1.0 + 1e-7:
+        return (ax + t * rx, ay + t * ry)
+    return None
+
+
+def _segments_intersections(segs_a, segs_b, bounds):
+    """Пересечения двух наборов отрезков с пространственным бакетингом."""
+    if not segs_a or not segs_b:
+        return []
+    x_min, x_max, y_min, y_max = bounds
+    if x_max <= x_min or y_max <= y_min:
+        return []
+    nx, ny = 32, 24
+    cw = (x_max - x_min) / nx
+    ch = (y_max - y_min) / ny
+    buckets = {}
+    for idx, (p, q) in enumerate(segs_b):
+        px0, px1 = (p[0], q[0]) if p[0] <= q[0] else (q[0], p[0])
+        py0, py1 = (p[1], q[1]) if p[1] <= q[1] else (q[1], p[1])
+        i0 = int((px0 - x_min) / cw)
+        i1 = int((px1 - x_min) / cw)
+        j0 = int((py0 - y_min) / ch)
+        j1 = int((py1 - y_min) / ch)
+        i0 = 0 if i0 < 0 else (nx - 1 if i0 >= nx else i0)
+        i1 = 0 if i1 < 0 else (nx - 1 if i1 >= nx else i1)
+        j0 = 0 if j0 < 0 else (ny - 1 if j0 >= ny else j0)
+        j1 = 0 if j1 < 0 else (ny - 1 if j1 >= ny else j1)
+        for bi in range(i0, i1 + 1):
+            for bj in range(j0, j1 + 1):
+                buckets.setdefault((bi, bj), []).append(idx)
+    out = []
+    for a, b in segs_a:
+        ax0, ax1 = (a[0], b[0]) if a[0] <= b[0] else (b[0], a[0])
+        ay0, ay1 = (a[1], b[1]) if a[1] <= b[1] else (b[1], a[1])
+        i0 = int((ax0 - x_min) / cw)
+        i1 = int((ax1 - x_min) / cw)
+        j0 = int((ay0 - y_min) / ch)
+        j1 = int((ay1 - y_min) / ch)
+        i0 = 0 if i0 < 0 else (nx - 1 if i0 >= nx else i0)
+        i1 = 0 if i1 < 0 else (nx - 1 if i1 >= nx else i1)
+        j0 = 0 if j0 < 0 else (ny - 1 if j0 >= ny else j0)
+        j1 = 0 if j1 < 0 else (ny - 1 if j1 >= ny else j1)
+        seen = set()
+        for bi in range(i0, i1 + 1):
+            for bj in range(j0, j1 + 1):
+                for idx in buckets.get((bi, bj), ()):
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                    sb = segs_b[idx]
+                    pt = _seg_seg_point(a, b, sb[0], sb[1])
+                    if pt is not None:
+                        out.append(pt)
+    return out
 
 
 def nice_step(raw):
@@ -516,6 +724,13 @@ class Board:
         self._plot_job = None
         self._plot_drag = None
         self.func_rows = {}
+
+        # параметр a для формул с параметром: ползунок + анимация
+        self.param_a = 1.0
+        self._anim_job = None
+        self._anim_dir = 1
+        self._param_syncing = False
+        self._param_fast_until = 0.0
 
         # временное состояние мыши
         self._p1 = None
@@ -648,14 +863,44 @@ class Board:
 
         tk.Label(right, text="ГРАФИКИ ФУНКЦИЙ", bg=PANEL, fg=HDR,
                  font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", padx=12, pady=(12, 2))
-        tk.Label(right, text="Примеры: x**2 - 4 · 2*x + 1 · sin(x) · sqrt(x) · 1/x · 2x^2 · abs(x)",
+        tk.Label(right, text="Примеры: x**2 - 4 · a*x + 2 · sin(x) · 2x^2 · |x| + |y| = 4 · "
+                              "x^2 + y^2 = 25 · (x - a)^2 + y^2 = 9",
                  bg=PANEL, fg=MUTED, font=("Segoe UI", 8), justify="left",
                  wraplength=268, anchor="w").pack(fill="x", padx=12)
 
         self.func_box = tk.Frame(right, bg=PANEL)
         self.func_box.pack(fill="x", padx=4, pady=(6, 2))
 
-        self._btn(right, "+ Добавить функцию", self.add_func).pack(fill="x", padx=8, pady=2)
+        # --- компактный ползунок параметра a (появляется, если в формулах есть a)
+        self.param_box = tk.Frame(right, bg=PANEL)
+        head = tk.Frame(self.param_box, bg=PANEL)
+        head.pack(fill="x", padx=2)
+        tk.Label(head, text="ПАРАМЕТР a", bg=PANEL, fg=HDR,
+                 font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left")
+        self.param_play_btn = tk.Button(head, text="▶", width=2, command=self.toggle_param_anim,
+                                        bg=BTN, fg=FG, activebackground=ACCENT,
+                                        activeforeground="#ffffff", relief="flat", bd=0,
+                                        highlightthickness=0, cursor="hand2",
+                                        font=("Segoe UI", 9))
+        self.param_play_btn.pack(side="right")
+        self.param_entry = tk.Entry(head, width=7, bg="#242832", fg=FG, insertbackground=FG,
+                                    relief="flat", bd=0, highlightthickness=1,
+                                    highlightbackground="#2e3340", highlightcolor=ACCENT,
+                                    font=("Consolas", 10), justify="right")
+        self.param_entry.pack(side="right", padx=(0, 4), ipady=1)
+        self.param_entry.bind("<Return>", lambda e: self._param_from_entry())
+        self.param_entry.bind("<FocusOut>", lambda e: self._param_from_entry())
+        tk.Label(head, text="a =", bg=PANEL, fg=MUTED,
+                 font=("Consolas", 9)).pack(side="right", padx=(0, 3))
+        self.param_scale = tk.Scale(self.param_box, from_=-10.0, to=10.0, resolution=0.1,
+                                    orient="horizontal", showvalue=False, length=220,
+                                    bg=PANEL, fg=FG, troughcolor="#242832",
+                                    activebackground=ACCENT, highlightthickness=0,
+                                    bd=0, sliderrelief="flat", command=self._on_param_scale)
+        self.param_scale.pack(fill="x", padx=2, pady=(2, 0))
+
+        self.add_func_btn = self._btn(right, "+ Добавить функцию", self.add_func)
+        self.add_func_btn.pack(fill="x", padx=8, pady=2)
         self.plot_ix_btn = self._btn(right, "Точки пересечения: вкл", self.toggle_plot_ix)
         self.plot_ix_btn.pack(fill="x", padx=8, pady=2)
         self.plot_toggle_btn = self._btn(right, "Показать графики", self.toggle_plot_view)
@@ -756,6 +1001,108 @@ class Board:
                     f["expr"] = w["entry"].get()
                 except Exception:
                     pass
+        self._update_param_visibility()
+
+    def _fmt_param(self, value=None):
+        v = self.param_a if value is None else value
+        if abs(v) < 0.00005:
+            v = 0.0
+        s = ("%.4f" % v).rstrip("0").rstrip(".")
+        return s or "0"
+
+    def _apply_param_ui(self):
+        """Синхронизирует ползунок и поле ввода с текущим значением a."""
+        self._param_syncing = True
+        try:
+            self.param_scale.set(self.param_a)
+            self.param_entry.delete(0, "end")
+            self.param_entry.insert(0, self._fmt_param())
+        finally:
+            self._param_syncing = False
+
+    def _update_param_visibility(self):
+        need = any(uses_param_a(f.get("expr", "")) for f in self.funcs)
+        if need:
+            if self.param_box.winfo_manager() != "pack":
+                self.param_box.pack(fill="x", padx=8, pady=(6, 2), before=self.add_func_btn)
+            self._apply_param_ui()
+        else:
+            if self._anim_job is not None:
+                self._stop_param_anim()
+            if self.param_box.winfo_manager() == "pack":
+                self.param_box.pack_forget()
+
+    def _set_param_value(self, value, update_scale=True, update_entry=True):
+        try:
+            v = float(value)
+        except Exception:
+            return
+        if not math.isfinite(v):
+            return
+        v = max(-10.0, min(10.0, v))
+        self.param_a = v
+        self._param_fast_until = time.monotonic() + 0.3
+        self._param_syncing = True
+        try:
+            if update_scale:
+                self.param_scale.set(v)
+            if update_entry:
+                self.param_entry.delete(0, "end")
+                self.param_entry.insert(0, self._fmt_param(v))
+        finally:
+            self._param_syncing = False
+        self.dirty = True
+        if self.view == "plot":
+            self.redraw_plot()
+
+    def _on_param_scale(self, value):
+        if self._param_syncing:
+            return
+        self._set_param_value(value, update_scale=False, update_entry=True)
+
+    def _param_from_entry(self):
+        txt = self.param_entry.get().strip().replace(",", ".")
+        try:
+            v = float(txt)
+        except Exception:
+            self._apply_param_ui()
+            return
+        self._set_param_value(v, update_scale=True, update_entry=True)
+
+    def toggle_param_anim(self):
+        if self._anim_job is not None:
+            self._stop_param_anim()
+            return
+        self._anim_dir = 1 if self.param_a < 10.0 else -1
+        self.param_play_btn.configure(text="⏸")
+        self._anim_job = self.root.after(50, self._param_anim_tick)
+
+    def _stop_param_anim(self):
+        if self._anim_job is not None:
+            try:
+                self.root.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+        try:
+            self.param_play_btn.configure(text="▶")
+        except Exception:
+            pass
+
+    def _param_anim_tick(self):
+        self._anim_job = None
+        if self.view != "plot" or self.param_box.winfo_manager() != "pack":
+            self._stop_param_anim()
+            return
+        v = self.param_a + 0.1 * self._anim_dir
+        if v > 10.0 + 1e-9:
+            v = 10.0
+            self._anim_dir = -1
+        elif v < -10.0 - 1e-9:
+            v = -10.0
+            self._anim_dir = 1
+        self._set_param_value(v, update_scale=True, update_entry=True)
+        self._anim_job = self.root.after(50, self._param_anim_tick)
 
     def _on_func_key(self):
         self._sync_funcs_from_ui()
@@ -830,10 +1177,13 @@ class Board:
             self._plot_job = None
         self._pan_drag = None
         self._plot_drag = None
+        if view != "plot":
+            self._stop_param_anim()
         if view == "plot":
             if self.active_id is not None:
                 self.bake_active()
             self._sync_funcs_from_ui()
+            self._update_param_visibility()
         self.view = view
         self.plot_toggle_btn.configure(text="Вернуться к доске" if view == "plot"
                                        else "Показать графики")
@@ -859,6 +1209,7 @@ class Board:
             self.bake_active()
         was_plot = self.view == "plot"
         if was_plot:
+            self._stop_param_anim()
             self.view = "board"
             self.plot_toggle_btn.configure(text="Показать графики")
             self._update_hint()
@@ -910,7 +1261,8 @@ class Board:
     def _update_hint(self):
         if self.view == "plot":
             txt = ("Графики: колесо мыши — масштаб · перетаскивание (ЛКМ/ПКМ/СКМ) — сдвиг · "
-                   "наведите на жёлтую точку — её координаты · Enter в поле — построить")
+                   "наведите на жёлтую точку — её координаты · Enter в поле — построить · "
+                   "a в формуле — ползунок параметра · F(x,y)=0 — неявная кривая")
         else:
             txt = ("Shift — ровные углы · 1–5 — цвет · E — ластик · B — маркер · G — фон · "
                    "СКМ — сдвиг · колесо — масштаб · Ctrl+V — картинка из буфера · "
@@ -929,6 +1281,8 @@ class Board:
         self.plot_toggle_btn.configure(
             text="Вернуться к доске" if self.view == "plot" else "Показать графики")
         self._rebuild_func_rows(sync=False)
+        self._apply_param_ui()
+        self._update_param_visibility()
         self._update_hint()
 
     # ------------------------------------------------------- отрисовка ---
@@ -2088,49 +2442,79 @@ class Board:
         # --- графики
         self.plot_errors = []
         self.plot_points = []
-        # во время перетаскивания считаем кривые реже — кадры успевают за курсором
-        fast = self._plot_drag is not None
+        # во время перетаскивания/анимации/движения ползунка считаем кривые реже —
+        # кадры успевают за курсором и параметром a
+        fast = (self._plot_drag is not None or self._anim_job is not None
+                or time.monotonic() < self._param_fast_until)
         if fast:
             n = max(80, min(450, int(w / 4)))
         else:
             n = max(160, min(1400, int(w / 2)))
         xs = [x_min + (x_max - x_min) * i / n for i in range(n + 1)]
         evaluated = []
+        implicit_curves = []
         for f in self.funcs:
             expr = (f.get("expr") or "").strip()
             if not expr:
                 continue
             color = f.get("color", FUNC_PALETTE[0])
-            try:
-                code = compile(normalize_expr(expr), "<формула>", "eval")
-            except Exception:
+            kind, code, _uses_a, _err = parse_plot_formula(expr)
+            if code is None:
                 self.plot_errors.append("%s — ошибка записи" % expr)
                 continue
-            ns = dict(FUNCS)
-            ns["x"] = 0.0
-            ys = []
-            bad = None
-            for x in xs:
-                ns["x"] = x
-                try:
-                    y = float(eval(code, FUNC_GLOBALS, ns))
-                    if not math.isfinite(y):
+            if kind == "explicit":
+                ns = dict(FUNCS)
+                ns["x"] = 0.0
+                ns["a"] = self.param_a
+                ys = []
+                bad = None
+                for x in xs:
+                    ns["x"] = x
+                    try:
+                        y = float(eval(code, FUNC_GLOBALS, ns))
+                        if not math.isfinite(y):
+                            y = float("nan")
+                    except Exception as exc:
                         y = float("nan")
-                except Exception as exc:
-                    y = float("nan")
-                    if bad is None:
-                        bad = type(exc).__name__
-                ys.append(y)
-            if bad is not None and all(math.isnan(v) for v in ys):
-                self.plot_errors.append("%s — не вычисляется (%s)" % (expr, bad))
-                continue
-            evaluated.append((f, code, ns, ys))
-            self._draw_plot_curve(color, xs, ys, sx, sy, h)
+                        if bad is None:
+                            bad = type(exc).__name__
+                    ys.append(y)
+                if bad is not None and all(math.isnan(v) for v in ys):
+                    self.plot_errors.append("%s — не вычисляется (%s)" % (expr, bad))
+                    continue
+                evaluated.append((f, code, ns, ys))
+                self._draw_plot_curve(color, xs, ys, sx, sy, h)
+            else:
+                # неявное уравнение F(x, y) = 0: Marching Squares по видимой сетке
+                ns = dict(FUNCS)
+                ns["x"] = 0.0
+                ns["y"] = 0.0
+                ns["a"] = self.param_a
+                step_px = 13.0 if fast else 9.0
+                nx = max(24, min(200, int(w / step_px)))
+                ny = max(18, min(150, int(h / step_px)))
+                segs, valid = marching_squares_segments(
+                    code, ns, x_min, x_max, y_min, y_max, nx, ny)
+                if valid == 0:
+                    self.plot_errors.append("%s — не вычисляется" % expr)
+                    continue
+                implicit_curves.append({"segments": segs, "code": code, "ns": ns,
+                                        "expr": expr, "color": color})
+                for (p, q) in segs:
+                    c.create_line(sx(p[0]), sy(p[1]), sx(q[0]), sy(q[1]),
+                                  fill=color, width=2.4, capstyle="round",
+                                  joinstyle="round", tags="plot")
 
         # --- точки пересечения графиков и осей
-        if self.plot_show_ix and evaluated:
-            self.plot_points = self._compute_plot_points(
-                evaluated, xs, x_min, x_max, y_min, y_max, scale)
+        if self.plot_show_ix:
+            if evaluated:
+                self.plot_points = self._compute_plot_points(
+                    evaluated, xs, x_min, x_max, y_min, y_max, scale)
+            if implicit_curves:
+                ipts = self._compute_implicit_plot_points(
+                    implicit_curves, evaluated, xs, x_min, x_max, y_min, y_max, scale, h)
+                self.plot_points = self._merge_plot_points(
+                    self.plot_points + ipts, x_min, x_max, y_min, y_max, scale)
             for (px_, py_) in self.plot_points:
                 X, Y = sx(px_), sy(py_)
                 c.create_oval(X - 7, Y - 7, X + 7, Y + 7, outline=SNAP_COLOR,
@@ -2177,6 +2561,166 @@ class Board:
                 flat = [v for p in run for v in p]
                 c.create_line(flat, fill=color, width=2.4, capstyle="round",
                               joinstyle="round", tags="plot")
+
+    def _merge_plot_points(self, pts, x_min, x_max, y_min, y_max, scale):
+        """Фильтр по видимой области и удаление дубликатов (по экранному расстоянию)."""
+        out = []
+        eps = 1e-9
+        for (x, y) in pts:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            if not (x_min - eps <= x <= x_max + eps and y_min - eps <= y <= y_max + eps):
+                continue
+            dup = False
+            for (ux, uy) in out:
+                if abs(x - ux) * scale < 6.0 and abs(y - uy) * scale < 6.0:
+                    dup = True
+                    break
+            if not dup:
+                out.append((x, y))
+        return out
+
+    def _compute_implicit_plot_points(self, implicit_curves, evaluated, xs,
+                                      x_min, x_max, y_min, y_max, scale, h):
+        """Жёлтые точки для неявных кривых: с осями, явными и другими неявными."""
+        pts = []
+
+        # 1) пересечения неявных кривых с осями координат
+        for cur in implicit_curves:
+            F = cur["code"]
+            nsF = cur["ns"]
+
+            def axis_x(x, F=F, nsF=nsF):
+                nsF["x"] = x
+                nsF["y"] = 0.0
+                try:
+                    v = float(eval(F, FUNC_GLOBALS, nsF))
+                except Exception:
+                    return None
+                return v if math.isfinite(v) else None
+
+            if y_min <= 0.0 <= y_max:
+                gs = [axis_x(x) for x in xs]
+                pair_pts = []
+                zeros = 0
+                for k in range(len(xs) - 1):
+                    g1, g2 = gs[k], gs[k + 1]
+                    if g1 is None or g2 is None:
+                        continue
+                    if g1 == 0.0:
+                        zeros += 1
+                        pair_pts.append((xs[k], 0.0))
+                    elif (g1 > 0) != (g2 > 0):
+                        r = _bisect_root(axis_x, xs[k], xs[k + 1], g1, g2)
+                        if r is not None:
+                            pair_pts.append((r, 0.0))
+                if zeros <= 2:       # кривая не совпадает с осью X
+                    pts.extend(pair_pts)
+
+            def axis_y(y, F=F, nsF=nsF):
+                nsF["x"] = 0.0
+                nsF["y"] = y
+                try:
+                    v = float(eval(F, FUNC_GLOBALS, nsF))
+                except Exception:
+                    return None
+                return v if math.isfinite(v) else None
+
+            if x_min <= 0.0 <= x_max:
+                ny = max(160, min(600, int(h / 2)))
+                ysv = [y_min + (y_max - y_min) * i / ny for i in range(ny + 1)]
+                gs = [axis_y(y) for y in ysv]
+                pair_pts = []
+                zeros = 0
+                for k in range(len(ysv) - 1):
+                    g1, g2 = gs[k], gs[k + 1]
+                    if g1 is None or g2 is None:
+                        continue
+                    if g1 == 0.0:
+                        zeros += 1
+                        pair_pts.append((0.0, ysv[k]))
+                    elif (g1 > 0) != (g2 > 0):
+                        r = _bisect_root(axis_y, ysv[k], ysv[k + 1], g1, g2)
+                        if r is not None:
+                            pair_pts.append((0.0, r))
+                if zeros <= 2:       # кривая не совпадает с осью Y
+                    pts.extend(pair_pts)
+
+        # 2) пересечения неявных кривых с явными функциями y = f(x):
+        # ищем смену знака F(x, f(x)) вдоль выборки x и уточняем бисекцией
+        for cur in implicit_curves:
+            F = cur["code"]
+            nsF = cur["ns"]
+            for (_f, code_e, ns_e, ys) in evaluated:
+                gs = []
+                for x, y in zip(xs, ys):
+                    if y != y:
+                        gs.append(None)
+                        continue
+                    nsF["x"] = x
+                    nsF["y"] = y
+                    try:
+                        v = float(eval(F, FUNC_GLOBALS, nsF))
+                    except Exception:
+                        v = None
+                    if v is None or not math.isfinite(v):
+                        gs.append(None)
+                    else:
+                        gs.append(v)
+
+                def diff(xx, F=F, nsF=nsF, code_e=code_e, ns_e=ns_e):
+                    ns_e["x"] = xx
+                    try:
+                        yy = float(eval(code_e, FUNC_GLOBALS, ns_e))
+                    except Exception:
+                        return None
+                    if not math.isfinite(yy):
+                        return None
+                    nsF["x"] = xx
+                    nsF["y"] = yy
+                    try:
+                        vv = float(eval(F, FUNC_GLOBALS, nsF))
+                    except Exception:
+                        return None
+                    return vv if math.isfinite(vv) else None
+
+                pair_pts = []
+                zeros = 0
+                for k in range(len(xs) - 1):
+                    g1, g2 = gs[k], gs[k + 1]
+                    if g1 is None or g2 is None:
+                        continue
+                    y1, y2 = ys[k], ys[k + 1]
+                    if y1 != y1 or y2 != y2:
+                        continue
+                    if abs(y2 - y1) * scale > 5.0 * h:   # скачок на асимптоте
+                        continue
+                    if g1 == 0.0:
+                        zeros += 1
+                        pair_pts.append((xs[k], y1))
+                    elif (g1 > 0) != (g2 > 0):
+                        r = _bisect_root(diff, xs[k], xs[k + 1], g1, g2)
+                        if r is None:
+                            continue
+                        ns_e["x"] = r
+                        try:
+                            yr = float(eval(code_e, FUNC_GLOBALS, ns_e))
+                        except Exception:
+                            continue
+                        if math.isfinite(yr):
+                            pair_pts.append((r, yr))
+                if zeros <= 2:       # совпадающие графики не засыпаем точками
+                    pts.extend(pair_pts)
+
+        # 3) пересечения неявных кривых между собой (по отрезкам Marching Squares)
+        bounds = (x_min, x_max, y_min, y_max)
+        for i in range(len(implicit_curves)):
+            for j in range(i + 1, len(implicit_curves)):
+                pts.extend(_segments_intersections(
+                    implicit_curves[i]["segments"],
+                    implicit_curves[j]["segments"], bounds))
+
+        return pts
 
     def _compute_plot_points(self, evaluated, xs, x_min, x_max, y_min, y_max, scale):
         """Пересечения графиков с осями (f(x)=0, x=0) и между собой (f_i = f_j)."""
@@ -2423,7 +2967,7 @@ class Board:
                 "funcs": [{"expr": f.get("expr", ""), "color": f.get("color", FUNC_PALETTE[0])}
                           for f in self.funcs],
                 "plot": {"scale": self.plot_scale, "cx": self.plot_cx, "cy": self.plot_cy,
-                         "ix": self.plot_show_ix},
+                         "ix": self.plot_show_ix, "a": self.param_a},
                 "camera": {"x": self.cam_x, "y": self.cam_y, "k": self.cam_k},
                 "view": self.view}
         try:
@@ -2470,6 +3014,10 @@ class Board:
             except Exception:
                 self.plot_scale, self.plot_cx, self.plot_cy = 46.0, 0.0, 0.0
             self.plot_show_ix = bool(plot.get("ix", True))
+            try:
+                self.param_a = max(-10.0, min(10.0, float(plot.get("a", 1.0))))
+            except Exception:
+                self.param_a = 1.0
             cam = data.get("camera") if isinstance(data.get("camera"), dict) else {}
             try:
                 self.cam_x = float(cam.get("x", 0.0))
