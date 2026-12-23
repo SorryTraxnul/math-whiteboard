@@ -404,8 +404,8 @@ FUNCS = {
 FUNC_GLOBALS = {"__builtins__": {}}
 
 
-VAR_A_RE = re.compile(r"(?<![A-Za-z0-9_])a(?![A-Za-z0-9_])")
-VAR_Y_RE = re.compile(r"(?<![A-Za-z0-9_])y(?![A-Za-z0-9_])")
+VAR_A_RE = re.compile(r"(?<![A-Za-z_])a(?![A-Za-z_])")
+VAR_Y_RE = re.compile(r"(?<![A-Za-z_])y(?![A-Za-z_])")
 
 
 def uses_param_a(expr):
